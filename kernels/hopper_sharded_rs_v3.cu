@@ -15,6 +15,9 @@
 //           TP=4 B=1 (M<=8,  vloc<=32768): 16 CTAs/logit x 512 thr, MAX_ELEMS=4
 //           TP=8 B=2 (M<=16, vloc<=16384):  8 CTAs/logit x 512 thr, MAX_ELEMS=4
 //           TP=4 B=2 (M<=16, vloc<=32768):  8 CTAs/logit x 512 thr, MAX_ELEMS=8
+//       * H20-3e (78 SM) TP8 fallback below: masked 256-thread templates use
+//         148..210 regs => 1 CTA/SM, so cap CPL at 8 (M<=8) / 4 (M<=16).
+//         Grid then <= 64, fitting the 78-SM cooperative residency budget.
 //       * 1-Exchange early-exit greedy (T==0.0) path (per-request, even in mixed batches!).
 //       * 1-Pass Fast-Nucleus Exact Collector for top_p / top_k (eliminates 3 passes,
 //         2 NVLink exchanges, and Phase 1.5c refresh on real LLM distributions, with
@@ -2763,6 +2766,24 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> hopper_sharded_rs_v3(
     const bool has_mask  = (do_min_p || do_top_k || do_top_p);
     const bool t_f32     = (target_logits.scalar_type() == torch::kFloat32);
     const bool d_f32     = has_draft ? (draft_logits->scalar_type() == torch::kFloat32) : false;
+    int device_sms = 0;
+    cudaError_t sms_err = cudaDeviceGetAttribute(
+        &device_sms, cudaDevAttrMultiProcessorCount, target_logits.get_device());
+    TORCH_CHECK(sms_err == cudaSuccess && device_sms > 0,
+                "rs_v3: failed to query SM count: ", cudaGetErrorString(sms_err));
+    // Only the TP8 (vocab_local<=16384) H20-class path is retuned here. TP4
+    // widths need a separate capacity calculation before H20 TP4 use.
+    const bool h20_grid = (device_sms <= 96 && vocab_local <= 16384);
+    // H20e TP4 (vocab_local=32320): the original masked templates launch
+    // 16 CTAs/logit x 256 threads at 152..210 regs (1 CTA/SM), so even B=1
+    // k=5 (num_logits=6 -> grid 96) exceeds the 78-SM cooperative budget.
+    // Use fewer CTAs/logit with wider per-thread coverage:
+    //   M<=8  (<=8 logits) : CPL=8, 256 thr, 16 elems -> grid <=64
+    //   M=9..16            : CPL=4, 256 thr, 32 elems -> grid <=64
+    // Unmasked B=1 already fits (REG 56, 2 CTA/SM -> grid<=128 <= 156);
+    // unmasked B=2 used CPL=8, 512 thr, 8 elems (REG 72 -> 1 CTA/SM,
+    // grid up to128), so retune it to CPL=4, 512 thr, 16 elems -> grid<=64.
+    const bool h20_tp4 = (device_sms <= 96 && vocab_local > 16384 && vocab_local <= 32768);
 
     const void* drm_ptr = draft_row_map.has_value() ? draft_row_map->data_ptr() : nullptr;
     const bool rm_i64   = draft_row_map.has_value() && draft_row_map->scalar_type() == torch::kInt64;
@@ -2815,7 +2836,36 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> hopper_sharded_rs_v3(
             num_reqs, num_logits, scale_target_temp, do_min_p, do_top_k, do_top_p, host_epoch, stream)
 
     #define DISPATCH_C(TL, DL, HD, UB, HM) do { \
-        if (num_logits <= 8) { \
+        if (h20_grid && HM) { \
+            /* 256-thread masked kernels are register-heavy (1 CTA/SM on H20). */ \
+            if (num_logits <= 8) { \
+                LAUNCH_CFG(TL, DL, HD, UB, true, 8, 8, 256); \
+            } else { \
+                LAUNCH_CFG(TL, DL, HD, UB, true, 4, 16, 256); \
+            } \
+        } else if (h20_grid && !HM) { \
+            /* 512-thread unmasked kernels: halve CPL for safe cooperative grid. */ \
+            if (num_logits <= 8) { \
+                LAUNCH_CFG(TL, DL, HD, UB, false, 8, 4, 512); \
+            } else { \
+                LAUNCH_CFG(TL, DL, HD, UB, false, 4, 8, 512); \
+            } \
+        } else if (h20_tp4 && HM) { \
+            /* H20 TP4 masked: 1 CTA/SM at 256 threads; keep grid <= 64. */ \
+            if (num_logits <= 8) { \
+                LAUNCH_CFG(TL, DL, HD, UB, true, 8, 16, 256); \
+            } else { \
+                LAUNCH_CFG(TL, DL, HD, UB, true, 4, 32, 256); \
+            } \
+        } else if (h20_tp4 && !HM) { \
+            if (num_logits <= 8) { \
+                /* Original TP4 B=1 config: 56 regs -> 2 CTA/SM, grid<=128 <= 156. */ \
+                LAUNCH_CFG(TL, DL, HD, UB, false, 16, 4, 512); \
+            } else { \
+                /* TP4 B=2 unmasked: fewer CTAs/logit to stay within 78 SMs. */ \
+                LAUNCH_CFG(TL, DL, HD, UB, false, 4, 16, 512); \
+            } \
+        } else if (num_logits <= 8) { \
             if constexpr (HM) { \
                 /* 256 threads gets 255 regs/thr -> 0 spills across ALL HAS_MASK=true paths! */ \
                 if (vocab_local <= 16384) { \

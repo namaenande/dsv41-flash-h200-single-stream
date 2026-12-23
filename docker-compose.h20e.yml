@@ -1,0 +1,134 @@
+# Portable Docker Compose example for the H20e (78 SM) TP4 optimized stack.
+# Copy to docker-compose.yml and adjust the variables (or export them / use .env):
+#   H20_MODEL_HOST=/path/to/DeepSeek-V4.1-Flash-1214   (required, host checkpoint directory)
+#   H20_REPO=/path/to/dsv41-flash-h20-single-stream    (default: current directory)
+#   H20_BUILD=/path/to/kernels/build                   (default: ./kernels/build from build-kernels.sh)
+#   H20_CACHE=/path/to/cache                           (default: ./cache; holds vllm/triton/tilelang/hf/flashinfer)
+#   H20_BIND=0.0.0.0  H20_PORT=8011                    (host exposure)
+# GPUs default to device_ids 0,1,2,3; change below for your host.
+#
+# This file mounts individual overlay Python files read-only over the stock image, exactly like
+# scripts/serve-tp4-h20.sh. HOPPER_NO_SHARDED_RS / HOPPER_NO_DTAIL are intentionally absent
+# (new H20 TP4 kernels enabled). To use the older fallback profile set both to "1" and point
+# H20_BUILD at the pre-adaptation build. HOPPER_* gates test presence/truthiness, not "0".
+# See docs/H20E_TP4.md for measured results, memory tradeoffs, and validation scope.
+name: h20-port
+services:
+  deepseek-v4-flash-h20-opt:
+    image: vllm/vllm-openai:v0.35.0
+    restart: unless-stopped
+    ipc: host
+    security_opt:
+    - label=disable
+    ports:
+    - ${H20_BIND:-0.0.0.0}:${H20_PORT:-8011}:8000
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      stack:
+        soft: 67108864
+        hard: 67108864
+    environment:
+      VLLM_ENGINE_READY_TIMEOUT_S: '3600'
+      VLLM_USE_RUST_FRONTEND: '1'
+      VLLM_USE_BREAKABLE_CUDAGRAPH: '1'
+      VLLM_ENABLE_CUDA_COMPATIBILITY: '0'
+      HF_HUB_OFFLINE: '1'
+      VLLM_KEEP_PAGE_CACHE: '1'
+      HOPPER_KERNEL_BUILD_DIR: /opt/build
+      TILELANG_CACHE_DIR: /root/.tilelang
+      TRITON_CACHE_DIR: /root/.triton
+      VLLM_CACHE_ROOT: /root/.cache/vllm
+    volumes:
+    - ${H20_MODEL_HOST:?Set H20_MODEL_HOST to the local DeepSeek-V4.1-Flash-1214 checkpoint}:/models:ro
+    - ${H20_BUILD:-./kernels/build}:/opt/build:ro
+    - ${H20_CACHE:-./cache}/flashinfer:/root/.cache/flashinfer:rw
+    - ${H20_CACHE:-./cache}/hf:/root/.cache/huggingface:rw
+    - ${H20_CACHE:-./cache}/vllm:/root/.cache/vllm:rw
+    - ${H20_CACHE:-./cache}/tilelang:/root/.tilelang:rw
+    - ${H20_CACHE:-./cache}/triton:/root/.triton:rw
+    - ${H20_REPO:-.}/overlay/vllm/entrypoints/serve/middleware/authenticate.py:/usr/local/lib/python3.14/dist-packages/vllm/entrypoints/serve/middleware/authenticate.py:ro
+    - ${H20_REPO:-.}/overlay/vllm/entrypoints/serve/middleware/deepseek_search_proxy.py:/usr/local/lib/python3.14/dist-packages/vllm/entrypoints/serve/middleware/deepseek_search_proxy.py:ro
+    - ${H20_REPO:-.}/overlay/vllm/model_executor/model_loader/weight_utils.py:/usr/local/lib/python3.14/dist-packages/vllm/model_executor/model_loader/weight_utils.py:ro
+    - ${H20_REPO:-.}/overlay/vllm/models/deepseek_v41/attention.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/attention.py:ro
+    - ${H20_REPO:-.}/overlay/vllm/models/deepseek_v41/common/ops/cache_utils.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/common/ops/cache_utils.py:ro
+    - ${H20_REPO:-.}/overlay/vllm/models/deepseek_v41/decoder_replay_layers.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/decoder_replay_layers.py:ro
+    - ${H20_REPO:-.}/overlay/vllm/models/deepseek_v41/nvidia/dspark.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/nvidia/dspark.py:ro
+    - ${H20_REPO:-.}/overlay/vllm/models/deepseek_v41/nvidia/hopper_mega.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/nvidia/hopper_mega.py:ro
+    - ${H20_REPO:-.}/overlay/vllm/models/deepseek_v41/nvidia/model.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/nvidia/model.py:ro
+    - ${H20_REPO:-.}/overlay/vllm/models/deepseek_v41/nvidia/ops/candidate_indexer.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/nvidia/ops/candidate_indexer.py:ro
+    - ${H20_REPO:-.}/overlay/vllm/models/deepseek_v41/nvidia/ops/cute_dsl/all_reduce_mhc.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/nvidia/ops/cute_dsl/all_reduce_mhc.py:ro
+    - ${H20_REPO:-.}/overlay/vllm/models/deepseek_v41/nvidia/ops/mhc.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/nvidia/ops/mhc.py:ro
+    - ${H20_REPO:-.}/overlay/vllm/models/deepseek_v41/nvidia/ops/o_proj.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/nvidia/ops/o_proj.py:ro
+    - ${H20_REPO:-.}/overlay/vllm/models/deepseek_v41/nvidia/prefill_comm.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/nvidia/prefill_comm.py:ro
+    - ${H20_REPO:-.}/overlay/vllm/models/deepseek_v41/nvidia/prefill_sp.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/nvidia/prefill_sp.py:ro
+    - ${H20_REPO:-.}/overlay/vllm/models/deepseek_v41/nvidia/quantization.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/nvidia/quantization.py:ro
+    - ${H20_REPO:-.}/overlay/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/gemv.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/gemv.py:ro
+    - ${H20_REPO:-.}/overlay/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/mhc.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/mhc.py:ro
+    - ${H20_REPO:-.}/overlay/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/sparse_mla.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/sparse_mla.py:ro
+    - ${H20_REPO:-.}/overlay/vllm/models/deepseek_v41/nvidia/specialized_decode/attention/aux_projections.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/nvidia/specialized_decode/attention/aux_projections.py:ro
+    - ${H20_REPO:-.}/overlay/vllm/models/deepseek_v41/nvidia/specialized_decode/engram/prefetch.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/nvidia/specialized_decode/engram/prefetch.py:ro
+    - ${H20_REPO:-.}/overlay/vllm/models/deepseek_v41/nvidia/specialized_decode/hopper/attention.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/nvidia/specialized_decode/hopper/attention.py:ro
+    - ${H20_REPO:-.}/overlay/vllm/models/deepseek_v41/nvidia/specialized_decode/hopper/indexer.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/nvidia/specialized_decode/hopper/indexer.py:ro
+    - ${H20_REPO:-.}/overlay/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/metadata_graphs.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/metadata_graphs.py:ro
+    - ${H20_REPO:-.}/overlay/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/model_state.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/model_state.py:ro
+    - ${H20_REPO:-.}/overlay/vllm/models/deepseek_v41/nvidia/specialized_decode/sampling/sharded_markov.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/nvidia/specialized_decode/sampling/sharded_markov.py:ro
+    - ${H20_REPO:-.}/overlay/vllm/models/deepseek_v41/nvidia/specialized_decode/sampling/sharded_markov_cute.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/nvidia/specialized_decode/sampling/sharded_markov_cute.py:ro
+    - ${H20_REPO:-.}/overlay/vllm/v1/worker/gpu/spec_decode/dspark/speculator.py:/usr/local/lib/python3.14/dist-packages/vllm/v1/worker/gpu/spec_decode/dspark/speculator.py:ro
+    - ${H20_REPO:-.}/overlay/vllm/v1/worker/gpu/spec_decode/dspark/utils.py:/usr/local/lib/python3.14/dist-packages/vllm/v1/worker/gpu/spec_decode/dspark/utils.py:ro
+    command:
+    - --host
+    - 0.0.0.0
+    - --port
+    - '8000'
+    - --model
+    - /models
+    - --served-model-name
+    - deepseek-flash
+    - --trust-remote-code
+    - --tensor-parallel-size
+    - '4'
+    - --max-num-batched-tokens
+    - '8192'
+    - --long-prefill-token-threshold
+    - '2048'
+    - --max-num-seqs
+    - '60'
+    - --max-model-len
+    - auto
+    - --enable-chunked-prefill
+    - --enable-prefix-caching
+    - --mm-encoder-tp-mode
+    - data
+    - --tokenizer-mode
+    - deepseek_v41
+    - --engram-config
+    - '{"cpu_offload":true}'
+    - --speculative-config
+    - '{"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic","rejection_sample_method":"block","enable_adaptive_verification":false}'
+    - --additional-config
+    - '{"dspark_fused_markov": true}'
+    - --reasoning-parser
+    - deepseek_v41
+    - --tool-call-parser
+    - deepseek_v41
+    - --enable-auto-tool-choice
+    - --enable-prompt-tokens-details
+    - --safetensors-load-strategy=prefetch
+    - --default-chat-template-kwargs
+    - '{"thinking":true,"reasoning_effort":"high"}'
+    - --disable-access-log-for-endpoints
+    - /metrics
+    deploy:
+      resources:
+        reservations:
+          devices:
+          - driver: nvidia
+            device_ids:
+            - '0'
+            - '1'
+            - '2'
+            - '3'
+            capabilities:
+            - gpu

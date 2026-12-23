@@ -3138,6 +3138,14 @@ class DeepseekV41LLMForCausalLM(
             and 0 < m_out <= 16
             and hidden_states.shape[1] == 5120
             and hidden_states.dtype == torch.bfloat16
+            # H20e TP4 measured regression at M=9..16 (large TP4 launch config):
+            # keep lossless12 for M<=8; TP8 has N<=16384 and remains positive at M<=16.
+            # H200 (SM>96) keeps the original M<=16 dispatch untouched.
+            and (
+                m_out <= 8
+                or l12[3] <= 20000
+                or torch.cuda.get_device_properties(hidden_states.device).multi_processor_count > 96
+            )
             and getattr(self.logits_processor, "scale", 1.0) == 1.0
             and getattr(self.logits_processor, "soft_cap", None) is None
             and not getattr(self.logits_processor, "logits_as_input", False)

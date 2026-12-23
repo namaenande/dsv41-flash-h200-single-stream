@@ -100,6 +100,16 @@ HF_CACHE_DIR=/path/to/huggingface_cache \
 ### 3. Bare-Metal / Custom Container Usage
 Alternatively, apply [patches/vllm-v0.35.0-hopper.patch](patches/vllm-v0.35.0-hopper.patch) or run `./scripts/apply-overlay.sh --backup`, compile via `python3 kernels/build_exts.py`, and set `HOPPER_KERNEL_BUILD_DIR=/path/to/kernels/build`.
 
+### H20e (78-SM) TP4 port
+
+This branch also adds a port for 8× H20-3e TP4 (SM90a, 78 SMs). It includes:
+
+- H20 TP4 cooperative-grid templates and dispatch for `hopper_sharded_rs_v3` (masked `num_logits≤8`: CPL8/ME16/256 threads; masked `9..16`: CPL4/ME32/256; unmasked `>8`: CPL4/ME16/512);
+- H20 TP4 capacity support for `hopper_dtail_v1` (up to 416 rows/CTA, base logits moved to an L2-resident workspace, each warp loops over 1–2 tile16 blocks);
+- an H20-class TP4 `M≤8` gate for lossless 12-bit `lm_head` (H200 `M≤16` and TP8 dispatch unchanged).
+
+All other H200 optimizations remain enabled. A tested launcher is provided at [`scripts/serve-tp4-h20.sh`](scripts/serve-tp4-h20.sh) and a portable compose template at [`docker-compose.h20e.yml`](docker-compose.h20e.yml). On 78-SM H20-3e TP4, the adapted stack measured 1.53× the stock step rate at concurrency 1 and 1.38× at concurrency 2 (same checkpoint/serving args). See [`docs/H20E_TP4.md`](docs/H20E_TP4.md) for changes, validation, memory tradeoffs and the previous safe fallback (`HOPPER_NO_SHARDED_RS=1 HOPPER_NO_DTAIL=1`).
+
 ---
 
 ## Kernel Map & Online Status

@@ -48,14 +48,21 @@ namespace dtail_v1 {
 constexpr int K = 5120;
 constexpr int RW = 256;
 constexpr int RW_PAD = RW + 32;         // 288 bf16 = 576 B (% 128 == 64 -> 0 bank conflicts on semb!)
-constexpr int G = 132;
+// H200 has 132 SMs; H20-3e has 78.  Keep the control-buffer ABI at the
+// original upper bound and use the actual device SM count at launch time.
+constexpr int MAX_CTAS = 132;
 constexpr int THR = 512;
 constexpr int NW = THR / 32;            // 16 warps/CTA -> 1 tile16/warp on TP=4, 100% MLP in Phase 1!
 constexpr int MAXR = 16;                // max draft rows R = num_reqs * k (e.g. B=2,k=8 or B=1,k=8)
 constexpr int MAXQ = 8;                 // max concurrent requests (MMA n8 columns)
 constexpr int MAXS = 8;                 // max speculative steps k (primary k=7, supports 1..8)
 constexpr int MAX_WORLD = 8;            // supports TP=1, 2, 4, 8
-constexpr int MAXV = 256;               // max vocab rows per CTA (TP=4: 256, TP=8: 128)
+// H20-3e TP4 (78 CTAs, vocab_local=32320): ceil(2020/78)*16 = 416 rows/CTA.
+// The per-row base logits are kept in a small global-memory workspace (L2
+// resident), which removes them from per-CTA dynamic SMEM so the 416-row
+// markov_w2 shard still fits in the Hopper 227 KB per-block shared limit.
+constexpr int MAXV = 416;
+constexpr int MAX_VOCAB_LOCAL = 32768;
 
 constexpr uint32_t TAG_BITS = 15u;
 constexpr uint32_t TAG_MASK = (1u << TAG_BITS) - 1u;      // 0x7FFF
@@ -69,10 +76,13 @@ struct alignas(128) DTailControl {
     // Double-buffered normalized/quantized activation staging (320 KB, 128B aligned)
     // BF16 uses [par][r][5120] bf16 (10240 B/row); FP8 uses [par][r][5120] u8 (5120 B/row)
     uint8_t  sa_buf[2][MAXR * K * 2];
+    // H20 TP4 needs 26 tile16/CTA (>16 warps): sbase is no longer kept in SMEM.
+    // Index as [r][vocab_local + local_vocab]; this small workspace stays in L2.
+    __nv_bfloat16 sbase_buf[2][MAXR * MAX_VOCAB_LOCAL];
     float    sxs[2][MAXR];              // FP8 per-row activation scales
     uint32_t p0_arrivals[2];            // Phase 0 writer arrival counter
     uint32_t p0_ready[2];               // Phase 0 ready tag
-    uint64_t part[2][MAXS][MAXQ][G];    // contention-free per-CTA best keys (135 KB)
+    uint64_t part[2][MAXS][MAXQ][MAX_CTAS]; // contention-free per-CTA best keys (sized for <=132 SMs)
     uint32_t arrivals[2][MAXS];         // 1 GPU atomic per CTA per step
     uint32_t epoch;                     // monotonic launch counter (advanced on GPU)
     uint32_t _pad[3];
@@ -376,11 +386,12 @@ struct DTailArgs {
     uint64_t multicast_ptr;
     int rank, world;
     int vocab_local, vocab_offset, nv_max;
+    int num_ctas;                       // actual cooperative grid (<= MAX_CTAS), e.g. 132 H200 / 78 H20-3e
     int rows, k, max_rows;
 };
 
 // ============================================================================
-// Persistent 1-Kernel Draft Tail (512 threads = 16 warps/CTA, 1 CTA/SM x 132)
+// Persistent 1-Kernel Draft Tail (512 threads = 16 warps/CTA, 1 CTA/SM x num_ctas)
 //   HEAD_MODE: 0 = BF16 (ALL R <= 16 in 1 pass, SMEM=147KB TP4 / 79KB TP8!),
 //              1 = FP8_E4M3 (ALL R <= 16 in 1 pass, HALF HBM traffic!),
 //              2 = MARKOV_ONLY (precomputed base_logits)
@@ -404,29 +415,30 @@ hopper_dtail_persistent_kernel(const DTailArgs A) {
     const int R      = rows * k;
     const int nv_max = A.nv_max;
 
-    // Partition vocab_local into 16-row tiles across all G=132 SMs
-    // TP=4 (32320): nt16_c in {15, 16} -> <= 1 tile/warp across 16 warps!
-    // TP=8 (16160): nt16_c in {7, 8}   -> <= 1 tile/warp on warps 0..7!
+    // Partition vocab_local into 16-row tiles across the actual cooperative grid.
+    // H200-132: TP8 nt16_c in {7,8}.  H20-78: TP8 nt16_c in {12,13}.
+    // Each CTA always owns fewer than 16 tile16 blocks, so the 16 warps cover it.
     const int ntile16 = A.vocab_local >> 4;
-    const int t16_0   = static_cast<int>((static_cast<int64_t>(ntile16) * c) / G);
-    const int t16_1   = static_cast<int>((static_cast<int64_t>(ntile16) * (c + 1)) / G);
+    const int t16_0   = static_cast<int>((static_cast<int64_t>(ntile16) * c) / A.num_ctas);
+    const int t16_1   = static_cast<int>((static_cast<int64_t>(ntile16) * (c + 1)) / A.num_ctas);
     const int nt16_c  = t16_1 - t16_0;
     const int v0      = t16_0 << 4;
     const int nv      = nt16_c << 4;
 
-    // Compact SMEM layout -> only 147 KB (TP=4) / 79 KB (TP=8), preserving 109-177 KB L1!
+    // Dynamic SMEM holds only the markov_w2 shard + Phase-2 scratch.  The
+    // per-row base logits live in DTailControl.sbase_buf[par] (L2 resident),
+    // so H20 TP4 nv_max=416 uses sw2 208 KB + p2 11 KB = ~219 KB dynamic.
     const size_t sw2_bytes   = static_cast<size_t>(nv_max) * RW * sizeof(__nv_bfloat16);
-    const size_t sbase_bytes = (HEAD_MODE < 2) ? (static_cast<size_t>(MAXR) * nv_max * sizeof(__nv_bfloat16)) : 0ull;
-    const size_t off_p2      = (sw2_bytes + sbase_bytes + 127ull) & ~127ull;
+    const size_t off_p2      = (sw2_bytes + 127ull) & ~127ull;
 
     __nv_bfloat16* sw2        = reinterpret_cast<__nv_bfloat16*>(sm);
-    __nv_bfloat16* sbase_bf16 = reinterpret_cast<__nv_bfloat16*>(sm + sw2_bytes);
     unsigned char* sm_p2      = sm + off_p2;
 
     // Read monotonic launch epoch once at kernel entry (all 132 CTAs see same epoch!)
     const uint32_t epoch = ld_relaxed_gpu_u32(&A.ctrl->epoch);
     const uint32_t par   = epoch & 1u;
     const uint32_t tag   = 1u + (epoch % 32767u);
+    __nv_bfloat16* sbase_bf16 = reinterpret_cast<__nv_bfloat16*>(A.ctrl->sbase_buf[par]);
 
     // Kick TMA bulk load of markov_w2 -> sw2 IMMEDIATELY so it overlaps with Phase 0 & Phase 1!
     if (tid == 0) {
@@ -572,12 +584,14 @@ hopper_dtail_persistent_kernel(const DTailArgs A) {
             }
             const int vl = tile8_rel * 8 + 2 * t;
             if (lo_v) {
-                sbase_bf16[static_cast<size_t>(g) * nv_max + vl + 0] = __float2bfloat16_rn(acc[0]);
-                sbase_bf16[static_cast<size_t>(g) * nv_max + vl + 1] = __float2bfloat16_rn(acc[1]);
+                const int gv = v0 + vl;
+                sbase_bf16[static_cast<size_t>(g) * A.vocab_local + gv + 0] = __float2bfloat16_rn(acc[0]);
+                sbase_bf16[static_cast<size_t>(g) * A.vocab_local + gv + 1] = __float2bfloat16_rn(acc[1]);
             }
             if (hi_v) {
-                sbase_bf16[static_cast<size_t>(g + 8) * nv_max + vl + 0] = __float2bfloat16_rn(acc[2]);
-                sbase_bf16[static_cast<size_t>(g + 8) * nv_max + vl + 1] = __float2bfloat16_rn(acc[3]);
+                const int gv = v0 + vl;
+                sbase_bf16[static_cast<size_t>(g + 8) * A.vocab_local + gv + 0] = __float2bfloat16_rn(acc[2]);
+                sbase_bf16[static_cast<size_t>(g + 8) * A.vocab_local + gv + 1] = __float2bfloat16_rn(acc[3]);
             }
         }
         __syncthreads();
@@ -757,12 +771,12 @@ hopper_dtail_persistent_kernel(const DTailArgs A) {
             const float ws0 = A.ws_lm_fp8[v_abs + 0];
             const float ws1 = A.ws_lm_fp8[v_abs + 1];
             if (lo_v) {
-                sbase_bf16[static_cast<size_t>(g) * nv_max + vl + 0] = __float2bfloat16_rn(acc[0] * xs0 * ws0);
-                sbase_bf16[static_cast<size_t>(g) * nv_max + vl + 1] = __float2bfloat16_rn(acc[1] * xs0 * ws1);
+                sbase_bf16[static_cast<size_t>(g) * A.vocab_local + v0 + vl + 0] = __float2bfloat16_rn(acc[0] * xs0 * ws0);
+                sbase_bf16[static_cast<size_t>(g) * A.vocab_local + v0 + vl + 1] = __float2bfloat16_rn(acc[1] * xs0 * ws1);
             }
             if (hi_v) {
-                sbase_bf16[static_cast<size_t>(g + 8) * nv_max + vl + 0] = __float2bfloat16_rn(acc[2] * xs1 * ws0);
-                sbase_bf16[static_cast<size_t>(g + 8) * nv_max + vl + 1] = __float2bfloat16_rn(acc[3] * xs1 * ws1);
+                sbase_bf16[static_cast<size_t>(g + 8) * A.vocab_local + v0 + vl + 0] = __float2bfloat16_rn(acc[2] * xs1 * ws0);
+                sbase_bf16[static_cast<size_t>(g + 8) * A.vocab_local + v0 + vl + 1] = __float2bfloat16_rn(acc[3] * xs1 * ws1);
             }
         }
         __syncthreads();
@@ -822,14 +836,16 @@ hopper_dtail_persistent_kernel(const DTailArgs A) {
 
     DTailMailbox* my_box = reinterpret_cast<DTailMailbox*>(A.peers[A.rank]);
     const int c_swiz = g & 1;
-    const bool active_warp = (warp < nt16_c);
 
     for (int step = 0; step < k; ++step) {
         uint64_t best[2] = {0ull, 0ull};
+        uint64_t fast_best = 0ull;
 
-        if (active_warp) {
+        // H20 TP4 has nt16_c=25..26 tiles per CTA but only NW=16 warps.
+        // Each warp handles 1-2 tile16 blocks; reduce once after the loop.
+        for (int tile_rel = warp; tile_rel < nt16_c; tile_rel += NW) {
             float acc[4] = {0.f, 0.f, 0.f, 0.f};
-            const int vl_base = warp << 4;
+            const int vl_base = tile_rel << 4;
             const __nv_bfloat16* w_lo = sw2  + static_cast<size_t>(vl_base + g) * RW + 8 * t;
             const __nv_bfloat16* w_hi = sw2  + static_cast<size_t>(vl_base + g + 8) * RW + 8 * t;
             const __nv_bfloat16* e_r  = semb + static_cast<size_t>(g) * RW_PAD + 8 * t;
@@ -882,7 +898,7 @@ hopper_dtail_persistent_kernel(const DTailArgs A) {
                                             + A.base_col + (v0 + vl);
                         base_v = __bfloat162float(A.base_logits[b_off]);
                     } else {
-                        base_v = __bfloat162float(sbase_bf16[static_cast<size_t>(my_r * k + step) * nv_max + vl]);
+                        base_v = __bfloat162float(sbase_bf16[static_cast<size_t>(my_r * k + step) * A.vocab_local + v0 + vl]);
                     }
                     const float bias_v = round_bf16_f32(my_acc);
                     float val = add_rn_f32(base_v, bias_v);
@@ -924,15 +940,8 @@ hopper_dtail_persistent_kernel(const DTailArgs A) {
                     __syncwarp();
                 }
 
-                // Warp-reduce across half (offset 2) and g=0..7 (offsets 4, 8, 16)
-                #pragma unroll
-                for (int off = 2; off <= 16; off <<= 1) {
-                    uint64_t o = shfl_xor_u64(my_best, off);
-                    if (o > my_best) my_best = o;
-                }
-                if (g == 0 && t < rows) {
-                    s_warp_best[warp * MAXQ + t] = my_best;
-                }
+                // Accumulate this lane's best across all tiles owned by the warp.
+                if (my_best > fast_best) fast_best = my_best;
             } else {
                 // General path for rows = 3..8
                 float    l_tmp[2];
@@ -970,7 +979,7 @@ hopper_dtail_persistent_kernel(const DTailArgs A) {
                                                     + A.base_col + (v0 + vl);
                                 base_v = __bfloat162float(A.base_logits[b_off]);
                             } else {
-                                base_v = __bfloat162float(sbase_bf16[static_cast<size_t>(r * k + step) * nv_max + vl]);
+                                base_v = __bfloat162float(sbase_bf16[static_cast<size_t>(r * k + step) * A.vocab_local + v0 + vl]);
                             }
                             const float bias_v = round_bf16_f32(acc[2 * half + col]);
                             float val = add_rn_f32(base_v, bias_v);
@@ -1015,23 +1024,32 @@ hopper_dtail_persistent_kernel(const DTailArgs A) {
                     __syncwarp();
                 }
 
-                #pragma unroll
-                for (int col = 0; col < 2; ++col) {
-                    #pragma unroll
-                    for (int off = 4; off <= 16; off <<= 1) {
-                        uint64_t o = shfl_xor_u64(best[col], off);
-                        if (o > best[col]) best[col] = o;
-                    }
-                }
-                if (g == 0) {
-                    s_warp_best[warp * MAXQ + 2 * t + 0] = best[0];
-                    s_warp_best[warp * MAXQ + 2 * t + 1] = best[1];
-                }
+            }
+        }
+        // Warp-reduce the accumulated tile maxima once per step. Warps with
+        // no tile (warp >= nt16_c) still publish zeros, as before.
+        if (rows <= 2) {
+            // Reduce across half (offset 2) and g=0..7 (offsets 4, 8, 16)
+            #pragma unroll
+            for (int off = 2; off <= 16; off <<= 1) {
+                uint64_t o = shfl_xor_u64(fast_best, off);
+                if (o > fast_best) fast_best = o;
+            }
+            if (g == 0 && t < rows) {
+                s_warp_best[warp * MAXQ + t] = fast_best;
             }
         } else {
+            #pragma unroll
+            for (int col = 0; col < 2; ++col) {
+                #pragma unroll
+                for (int off = 4; off <= 16; off <<= 1) {
+                    uint64_t o = shfl_xor_u64(best[col], off);
+                    if (o > best[col]) best[col] = o;
+                }
+            }
             if (g == 0) {
-                s_warp_best[warp * MAXQ + 2 * t + 0] = 0ull;
-                s_warp_best[warp * MAXQ + 2 * t + 1] = 0ull;
+                s_warp_best[warp * MAXQ + 2 * t + 0] = best[0];
+                s_warp_best[warp * MAXQ + 2 * t + 1] = best[1];
             }
         }
         __syncthreads();
@@ -1052,7 +1070,7 @@ hopper_dtail_persistent_kernel(const DTailArgs A) {
             int is_last = 0;
             if (lane == 0) {
                 uint32_t prev = atom_add_acq_rel_gpu_u32(&A.ctrl->arrivals[par][step], 1u);
-                if (prev == static_cast<uint32_t>(G - 1)) is_last = 1;
+                if (prev == static_cast<uint32_t>(A.num_ctas - 1)) is_last = 1;
             }
             is_last = __shfl_sync(0xFFFFFFFFu, is_last, 0);
 
@@ -1060,7 +1078,7 @@ hopper_dtail_persistent_kernel(const DTailArgs A) {
                 for (int r = 0; r < rows; ++r) {
                     uint64_t rk = 0ull;
                     const uint64_t* rp = &A.ctrl->part[par][step][r][0];
-                    for (int cc = lane; cc < G; cc += 32) {
+                    for (int cc = lane; cc < A.num_ctas; cc += 32) {
                         uint64_t v = ld_relaxed_gpu_u64(rp + cc);
                         if (v > rk) rk = v;
                     }
@@ -1251,8 +1269,8 @@ __global__ void quantize_lm_head_fp8_kernel(
 // ============================================================================
 static size_t compute_smem_bytes(int head_mode, int nv_max) {
     const size_t sw2_bytes   = static_cast<size_t>(nv_max) * RW * sizeof(__nv_bfloat16);
-    const size_t sbase_bytes = (head_mode < 2) ? (static_cast<size_t>(MAXR) * nv_max * sizeof(__nv_bfloat16)) : 0ull;
-    const size_t off_p2      = (sw2_bytes + sbase_bytes + 127ull) & ~127ull;
+    // base logits now live in DTailControl.sbase_buf (global/L2), independent of head_mode.
+    const size_t off_p2      = (sw2_bytes + 127ull) & ~127ull;
     const size_t p2_bytes    = static_cast<size_t>(MAXQ) * RW_PAD * sizeof(__nv_bfloat16)
                              + static_cast<size_t>(NW) * MAXQ * 16 * sizeof(__nv_bfloat16)
                              + static_cast<size_t>(NW * MAXQ + MAXQ) * sizeof(uint64_t)
@@ -1287,12 +1305,20 @@ static void launch_dtail_impl(const DTailArgs& args, int dev, cudaStream_t strea
     void* kargs[] = { const_cast<DTailArgs*>(&args) };
     cudaError_t err = cudaLaunchCooperativeKernel(
         reinterpret_cast<const void*>(hopper_dtail_persistent_kernel<HEAD_MODE, HAS_BETA>),
-        dim3(G, 1, 1),
+        dim3(args.num_ctas, 1, 1),
         dim3(THR, 1, 1),
         kargs,
         smem,
         stream);
     TORCH_CHECK(err == cudaSuccess, "hopper_dtail_v1 launch failed (smem=", smem, "): ", cudaGetErrorString(err));
+}
+
+static int device_sm_count(int dev) {
+    int sms = 0;
+    cudaError_t err = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    TORCH_CHECK(err == cudaSuccess, "dtail: cudaDeviceGetAttribute(SM count) failed: ", cudaGetErrorString(err));
+    TORCH_CHECK(sms > 0 && sms <= MAX_CTAS, "dtail: device SM count out of supported range: ", sms);
+    return sms;
 }
 
 static void fill_common_args(
@@ -1330,8 +1356,14 @@ static void fill_common_args(
     TORCH_CHECK(rank >= 0 && rank < world, "dtail: rank out of range");
     TORCH_CHECK(max_rows >= num_reqs && max_rows <= MAXQ, "dtail: max_rows out of range");
     TORCH_CHECK(vocab_local > 0 && vocab_local % 16 == 0, "dtail: vocab_local must be multiple of 16");
-    const int nv_max = (((vocab_local >> 4) + G - 1) / G) << 4;
-    TORCH_CHECK(nv_max <= MAXV, "dtail: vocab_local too large for 132-SM SMEM (nv_max=", nv_max, ")");
+    int current_dev = 0;
+    cudaError_t dev_err = cudaGetDevice(&current_dev);
+    TORCH_CHECK(dev_err == cudaSuccess, "dtail: cudaGetDevice failed: ", cudaGetErrorString(dev_err));
+    const int num_ctas = device_sm_count(current_dev);
+    // Round-robin partitioning gives each CTA either floor or ceil of the
+    // tile16 count. 132 -> 8 tile16 for TP8; 78 -> 13 tile16, nv_max=208.
+    const int nv_max = (((vocab_local >> 4) + num_ctas - 1) / num_ctas) << 4;
+    TORCH_CHECK(nv_max <= MAXV, "dtail: vocab_local too large for ", num_ctas, "-SM SMEM (nv_max=", nv_max, ")");
     TORCH_CHECK(markov_w1.scalar_type() == torch::kBFloat16 && markov_w1.is_contiguous() && markov_w1.size(1) == RW,
                 "dtail: markov_w1 [V, 256] bf16 contiguous");
     TORCH_CHECK(markov_w2_shard.scalar_type() == torch::kBFloat16 && markov_w2_shard.is_contiguous() && markov_w2_shard.size(1) == RW,
@@ -1389,6 +1421,7 @@ static void fill_common_args(
     a.vocab_local = vocab_local;
     a.vocab_offset = static_cast<int>(vocab_offset);
     a.nv_max = nv_max;
+    a.num_ctas = num_ctas;
     a.rows = static_cast<int>(num_reqs);
     a.k = static_cast<int>(num_steps);
     a.max_rows = static_cast<int>(max_rows);
@@ -1403,7 +1436,10 @@ static void fill_common_args(
 int64_t dtail_mailbox_bytes() { return static_cast<int64_t>(sizeof(dtail_v1::DTailMailbox)); }
 int64_t dtail_control_bytes() { return static_cast<int64_t>(sizeof(dtail_v1::DTailControl)); }
 int64_t dtail_smem_bytes(int64_t head_mode, int64_t vocab_local) {
-    const int nv_max = (((static_cast<int>(vocab_local) >> 4) + dtail_v1::G - 1) / dtail_v1::G) << 4;
+    int dev = 0;
+    TORCH_CHECK(cudaGetDevice(&dev) == cudaSuccess, "dtail_smem_bytes: cudaGetDevice failed");
+    const int num_ctas = dtail_v1::device_sm_count(dev);
+    const int nv_max = (((static_cast<int>(vocab_local) >> 4) + num_ctas - 1) / num_ctas) << 4;
     return static_cast<int64_t>(dtail_v1::compute_smem_bytes(static_cast<int>(head_mode), nv_max));
 }
 
